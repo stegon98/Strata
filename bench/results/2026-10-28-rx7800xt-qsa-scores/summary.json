@@ -1,0 +1,146 @@
+{
+  "source_commit": "46c152a1310f77cd2f0ce2c7cd213962df14fe83",
+  "hardware": {
+    "gpu": "Radeon RX 7800 XT 16 GB",
+    "arch": "gfx1101",
+    "cpu": "Ryzen 5800X3D",
+    "ram": "64 GB DDR4",
+    "os": "Linux"
+  },
+  "engine_version": "0.1.53",
+  "model": "Qwen3.8-Flash-Next IQ3_XXS",
+  "context": 262000,
+  "kv": "K8/V8",
+  "kv_resident": 32768,
+  "prefill_chunk": 16384,
+  "tail_skip": 7,
+  "prefix_reuse": 0,
+  "prompt_sha256": "83c335aa59253db94f2fd7aaaf331cb987789729446b273e373e3930b67cd1d6",
+  "order": [
+    "scores_long_off_a",
+    "scores_long_on_a",
+    "scores_long_on_b",
+    "scores_long_off_b"
+  ],
+  "runs": [
+    {
+      "label": "scores_long_off_a",
+      "engine_sha256": "4c3d749511925bc3c21cc620204ae9f32ab900cfce385a33b8d298503cb2c2f7",
+      "env_changes": {
+        "STRATA_SCORES_THREAD": "0"
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 250606,
+        "prompt_ms": 182068.6,
+        "prompt_per_token_ms": 0.727,
+        "prompt_per_second": 1376.4,
+        "predicted_n": 39,
+        "predicted_ms": 792.2,
+        "predicted_per_token_ms": 20.313,
+        "predicted_per_second": 49.2,
+        "draft_n": 35,
+        "draft_n_accepted": 26
+      },
+      "answer": "{\"ALFA\":\"CORALLO-4827\",\"BETA\":\"NEBULA-7359\",\"GAMMA\":\"QUARZO-1964\"}",
+      "finish_reason": "stop",
+      "min_vram_mib": 647,
+      "min_ram_mib": 6367
+    },
+    {
+      "label": "scores_long_on_a",
+      "engine_sha256": "4c3d749511925bc3c21cc620204ae9f32ab900cfce385a33b8d298503cb2c2f7",
+      "env_changes": {
+        "STRATA_SCORES_THREAD": "1",
+        "STRATA_SCORES_THREAD_TRACE": "1"
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 250606,
+        "prompt_ms": 144103.8,
+        "prompt_per_token_ms": 0.575,
+        "prompt_per_second": 1739.1,
+        "predicted_n": 39,
+        "predicted_ms": 807.2,
+        "predicted_per_token_ms": 20.697,
+        "predicted_per_second": 48.3,
+        "draft_n": 37,
+        "draft_n_accepted": 28
+      },
+      "answer": "{\"ALFA\":\"CORALLO-4827\",\"BETA\":\"NEBULA-7359\",\"GAMMA\":\"QUARZO-1964\"}",
+      "finish_reason": "stop",
+      "min_vram_mib": 669,
+      "min_ram_mib": 6267
+    },
+    {
+      "label": "scores_long_on_b",
+      "engine_sha256": "4c3d749511925bc3c21cc620204ae9f32ab900cfce385a33b8d298503cb2c2f7",
+      "env_changes": {
+        "STRATA_SCORES_THREAD": "1",
+        "STRATA_SCORES_THREAD_TRACE": "1"
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 250606,
+        "prompt_ms": 143354.3,
+        "prompt_per_token_ms": 0.572,
+        "prompt_per_second": 1748.2,
+        "predicted_n": 39,
+        "predicted_ms": 789.4,
+        "predicted_per_token_ms": 20.241,
+        "predicted_per_second": 49.4,
+        "draft_n": 35,
+        "draft_n_accepted": 26
+      },
+      "answer": "{\"ALFA\":\"CORALLO-4827\",\"BETA\":\"NEBULA-7359\",\"GAMMA\":\"QUARZO-1964\"}",
+      "finish_reason": "stop",
+      "min_vram_mib": 717,
+      "min_ram_mib": 6473
+    },
+    {
+      "label": "scores_long_off_b",
+      "engine_sha256": "4c3d749511925bc3c21cc620204ae9f32ab900cfce385a33b8d298503cb2c2f7",
+      "env_changes": {
+        "STRATA_SCORES_THREAD": "0"
+      },
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 250606,
+        "prompt_ms": 182514.0,
+        "prompt_per_token_ms": 0.728,
+        "prompt_per_second": 1373.1,
+        "predicted_n": 39,
+        "predicted_ms": 786.1,
+        "predicted_per_token_ms": 20.156,
+        "predicted_per_second": 49.6,
+        "draft_n": 35,
+        "draft_n_accepted": 26
+      },
+      "answer": "{\"ALFA\":\"CORALLO-4827\",\"BETA\":\"NEBULA-7359\",\"GAMMA\":\"QUARZO-1964\"}",
+      "finish_reason": "stop",
+      "min_vram_mib": 722,
+      "min_ram_mib": 6390
+    }
+  ],
+  "off": {
+    "n": 2,
+    "mean_prompt_ms": 182291.3,
+    "mean_prefill_tok_s": 1374.75
+  },
+  "on": {
+    "n": 2,
+    "mean_prompt_ms": 143729.05,
+    "mean_prefill_tok_s": 1743.65
+  },
+  "throughput_gain_percent": 26.82982319858094,
+  "time_reduction_percent": 21.154191121572996,
+  "saved_seconds": 38.56225,
+  "retrieval_correct": "3/3 in all four runs",
+  "scorer_parity": {
+    "cases": 35,
+    "expected_thread_cases": 26,
+    "bitwise_scores": 223664777,
+    "bitwise_ids": 11895800,
+    "guards": true
+  }
+}

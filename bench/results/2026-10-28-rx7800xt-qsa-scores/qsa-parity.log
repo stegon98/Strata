@@ -1,0 +1,41 @@
+qsa exact thread: the prompt's block scorer runs as the four-lanes-per-query kernel (nq=64 active_blocks=32769 capacity=65538; the same scores bit for bit; STRATA_SCORES_THREAD=0 turns it off)
+PASS ctx=131075 nq=1 capacity=262144 mode=0 bound=32769 expected_thread=0 scores=32769 ids=2051
+PASS ctx=131075 nq=6 capacity=262144 mode=0 bound=32769 expected_thread=0 scores=196612 ids=12306
+PASS ctx=131075 nq=8 capacity=262144 mode=0 bound=32769 expected_thread=0 scores=262148 ids=16408
+PASS ctx=131075 nq=9 capacity=262144 mode=0 bound=32769 expected_thread=0 scores=294915 ids=18459
+PASS ctx=131075 nq=63 capacity=262144 mode=0 bound=32769 expected_thread=0 scores=2063982 ids=129213
+PASS ctx=131075 nq=64 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=2096736 ids=131264
+PASS ctx=131075 nq=65 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=2129489 ids=133315
+PASS ctx=131075 nq=127 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=4159710 ids=260477
+PASS ctx=131075 nq=128 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=4192448 ids=262528
+PASS ctx=131075 nq=129 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=4225185 ids=264579
+PASS ctx=131075 nq=256 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=8380800 ids=525056
+PASS ctx=65535 nq=65 capacity=262144 mode=0 bound=16384 expected_thread=0 scores=1064464 ids=133315
+PASS ctx=65536 nq=65 capacity=262144 mode=0 bound=16385 expected_thread=1 scores=1064481 ids=133315
+PASS ctx=65537 nq=65 capacity=262144 mode=0 bound=16385 expected_thread=1 scores=1064497 ids=133315
+PASS ctx=65538 nq=65 capacity=262144 mode=0 bound=16385 expected_thread=1 scores=1064513 ids=133315
+PASS ctx=65539 nq=65 capacity=262144 mode=0 bound=16385 expected_thread=1 scores=1064529 ids=133315
+PASS ctx=131072 nq=65 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=2129441 ids=133315
+PASS ctx=262144 nq=65 capacity=262144 mode=0 bound=65537 expected_thread=1 scores=4259361 ids=133315
+PASS ctx=131075 nq=65 capacity=262144 mode=0 bound=0 expected_thread=0 scores=2129489 ids=133315
+PASS ctx=131075 nq=65 capacity=262144 mode=0 bound=-1 expected_thread=0 scores=2129489 ids=133315
+PASS ctx=131075 nq=65 capacity=262144 mode=0 bound=65539 expected_thread=0 scores=2129489 ids=133315
+PASS ctx=131075 nq=129 capacity=262144 mode=1 bound=32769 expected_thread=1 scores=4225185 ids=264579
+PASS ctx=131075 nq=129 capacity=262144 mode=2 bound=32769 expected_thread=1 scores=4225185 ids=264579
+PASS ctx=131075 nq=129 capacity=262144 mode=3 bound=32769 expected_thread=1 scores=4225185 ids=264579
+PASS ctx=131075 nq=129 capacity=262144 mode=4 bound=32769 expected_thread=1 scores=4225185 ids=264579
+PASS ctx=131075 nq=129 capacity=262144 mode=5 bound=32769 expected_thread=1 scores=4225185 ids=264579
+PASS ctx=131075 nq=65 capacity=131075 mode=0 bound=32769 expected_thread=1 scores=2129489 ids=133315
+PASS ctx=131072 nq=256 capacity=262144 mode=2 bound=32769 expected_thread=1 scores=8380608 ids=525056
+PASS ctx=131073 nq=256 capacity=262144 mode=2 bound=32769 expected_thread=1 scores=8380672 ids=525056
+PASS ctx=131074 nq=256 capacity=262144 mode=2 bound=32769 expected_thread=1 scores=8380736 ids=525056
+PASS ctx=131075 nq=256 capacity=262144 mode=2 bound=32769 expected_thread=1 scores=8380800 ids=525056
+PASS ctx=131072 nq=256 capacity=262144 mode=0 bound=32769 expected_thread=1 scores=8380608 ids=525056
+TIMING ctx=131072 nq=256 baseline_ms=4.368562 candidate_ms=1.051973 speedup=4.152733 trials=4 repeats_per_trial=10
+PASS ctx=240000 nq=256 capacity=262144 mode=0 bound=60001 expected_thread=1 scores=15352000 ids=525056
+TIMING ctx=240000 nq=256 baseline_ms=7.953926 candidate_ms=1.774456 speedup=4.482459 trials=4 repeats_per_trial=10
+PASS ctx=140000 nq=1024 capacity=262144 mode=0 bound=35001 expected_thread=1 scores=35709696 ids=2100224
+TIMING ctx=140000 nq=1024 baseline_ms=19.113716 candidate_ms=3.937293 speedup=4.854533 trials=4 repeats_per_trial=10
+PASS ctx=240000 nq=1024 capacity=262144 mode=0 bound=60001 expected_thread=1 scores=61309696 ids=2100224
+TIMING ctx=240000 nq=1024 baseline_ms=32.873611 candidate_ms=6.560477 speedup=5.010857 trials=4 repeats_per_trial=10
+QUALIFIED cases=35 expected_thread_cases=26 scores=223664777 ids=11895800 bitwise_scores=true bitwise_ids=true guards=true

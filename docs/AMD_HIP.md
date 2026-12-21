@@ -328,7 +328,7 @@ them in the server config's `env`, or in the shell.
 | --- | --- | --- | --- |
 | `STRATA_HIP_WMMA` | gfx12; gfx11 on request | gfx12 Linux: on with int8 KV. Windows and gfx11: `=1` | QSA prompt attention on the matrix cores. `=0` off; `=auto` takes it for batches of `STRATA_HIP_WMMA_MIN_Q` (64) or more queries, on gfx12 and now also on gfx11 (RX 7000, Strix Halo gfx1151, Radeon 780M); the 64 was measured on the R9700 only. Not bitwise: greedy text can differ from about token 50 on. |
 | `STRATA_PF_FUSED` | gfx12 native IQ packs; integrated gfx11 | gfx12 Linux: on for IQ3_S, IQ3_XXS and Q2_0 gate/up. Integrated gfx11 on Linux (Radeon 780M / 760M gfx1103, 890M / 880M gfx1150, Strix Halo gfx1151): on. IQ2 formats on gfx12, discrete gfx11 and Windows (the Strix Halo on Windows has it in its own set): `=1` | Prompt experts on int8 matrix-core kernels instead of MMQ. `=0` keeps MMQ in a build that has it (the release builds of 0.2.16 and later have none: `=0` there runs the prompt experts on the native int8 kernels, #6251); `STRATA_PF_FUSED_NATIVE=0` keeps MMQ with the flag set. Radeon 780M, Q2_0: prompt x1.30 at 2K tokens and x1.13 at 8K, no change at 300 and 1,000 tokens; forced-token KL against the FP16 path (24 prompts of 2,048 tokens, 64 tokens each) 0.0060 against 0.0054 for MMQ (ratio 1.10, 95% CI 0.93 to 1.37). The 890M / 880M and Strix Halo take it by the same rule and were not run. |
-| `STRATA_SCORES_THREAD` | gfx12, gfx1100 | gfx12: on; gfx1100: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
+| `STRATA_SCORES_THREAD` | gfx12, gfx1100, gfx1101 | gfx12: on; gfx1100/gfx1101: `=1` | Exact long-prompt QSA scorer (below). `=0` off. |
 | `STRATA_SELECT_WMMA=1` | gfx12 | Off | Matrix-core block scorer for the QSA top-k; selects slightly differently |
 | `STRATA_HC_Q8` | gfx12, gfx1151 | On | 8-bit hyper-connection weights; `=0` restores the bf16 read ([below](#strix-halo-8-bit-hyper-connection-weights-default-on-gfx1151)) |
 | `STRATA_GDN_CHUNKED=1` | gfx11 | Off | Chunked prompt GDN (next section) |
@@ -387,7 +387,7 @@ for i in 1 2 3; do ./build-hip/hip_gdn_chunked --bench-default; ./build-hip/hip_
 
 ### Exact long-prompt QSA scorer
 
-`STRATA_SCORES_THREAD=1` enables a HIP port of the exact score kernel on gfx1100 for batches of at least 64 queries with at
+`STRATA_SCORES_THREAD=1` enables a HIP port of the exact score kernel on gfx1100 and gfx1101 for batches of at least 64 queries with at
 least 16,385 live index blocks. On gfx12 it is on by default for those batches and `STRATA_SCORES_THREAD=0` turns it off. It
 is bitwise equal to the warp scorer. The default, short-prompt and decode paths keep the existing scorer.
 `STRATA_SCORES_THREAD_TRACE=1` prints an engagement line.
@@ -402,6 +402,10 @@ is bitwise equal to the warp scorer. The default, short-prompt and decode paths 
 On one RX 7900 XTX the gain was 10-13% at about 131K tokens and 22% at 240K. Cached follow-ups and a two-task coding pilot
 showed no repeatable gain, so this is opt-in on gfx1100, not a coding-speed recommendation. Data and limits:
 [docs/bench-results/2026-10-11-gfx1100-qsa-scores](bench-results/2026-10-11-gfx1100-qsa-scores/README.md).
+
+On one RX 7800 XT (gfx1101, Linux, HIP 0.1.53, IQ3_XXS, K8/V8), two fresh 250606-token prompt pairs improved from
+1374.8 to 1743.7 tok/s (+26.8%, 38.6 seconds saved). The 35-case scorer test passed bitwise on this card. This
+switch does not change the short-prompt or decode path. [Measurements and limits](../bench/results/2026-10-28-rx7800xt-qsa-scores/README.md).
 
 ### Deep contexts: the prompt's top-k selection
 
