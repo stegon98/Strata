@@ -530,6 +530,61 @@ void nc_rmsnorm_f32_to_bf16(const float* in, const __nv_bfloat16* w,
         fuse_q8 ? nc_act_img_col_bytes(H) : 0, fuse_q8 ? nc_act_img_dsz(H) : 0);
 }
 
+#if defined(NC_GFX1101)
+// Decode steps: the GPU writes the router result to pinned RAM and reads the CPU experts' sum from there. That replaces the
+// copies between kernels, each of which costs a launch and a wait.
+
+// out_f32 (pinned RAM) = in; accum = 0.
+__global__ void k_rx_latent_out(const __nv_bfloat16* __restrict__ in, float* __restrict__ out_f32, float* __restrict__ accum, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    out_f32[i] = nc_bf16_to_f32_dev(in[i]);
+    accum[i] = 0.0f;
+}
+
+void nc_rx_latent_out(const __nv_bfloat16* in, float* out_f32, float* accum, int n, cudaStream_t stream) {
+    k_rx_latent_out<<<(n + 255) / 256, 256, 0, stream>>>(in, out_f32, accum, n);
+}
+
+// k_rmsnorm_tmpl<float> of a + b, b in pinned RAM and read once. H <= 1024.
+__global__ void k_rx_rmsnorm_sum(const float* __restrict__ a, const float* __restrict__ b, const __nv_bfloat16* __restrict__ w,
+                                 __nv_bfloat16* __restrict__ out, int H, float eps, uint8_t* __restrict__ out_act_q8,
+                                 size_t cs, size_t dsz) {
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+    __shared__ float s_warp[8];
+    float x[4], sumsq = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int h = tid + 256 * j;
+        x[j] = h < H ? a[(int64_t)t * H + h] + b[(int64_t)t * H + h] : 0.0f;
+        sumsq = fmaf(x[j], x[j], sumsq);
+    }
+    sumsq = warp_reduce_sum(sumsq);
+    if (lane == 0) s_warp[wid] = sumsq;
+    __syncthreads();
+    float tot = (tid < 8) ? s_warp[tid] : 0.0f;
+    if (wid == 0) tot = warp_reduce_sum(tot);
+    if (tid == 0) s_warp[0] = rsqrtf(tot / (float)H + eps);
+    __syncthreads();
+    const float inv_rms = s_warp[0];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int h = tid + 256 * j;
+        if (h >= H) break;
+        const __nv_bfloat16 ob = nc_f32_to_bf16_dev(x[j] * inv_rms * nc_bf16_to_f32_dev(w[h]));
+        out[(int64_t)t * H + h] = ob;
+        if (out_act_q8 != nullptr)
+            d_store_q8_block_32x1(nc_bf16_to_f32_dev(ob), h >> 5, h & 31, out_act_q8 + (size_t)t * cs, H, dsz);
+    }
+}
+
+void nc_rx_rmsnorm_sum(const float* a, const float* b, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
+                       cudaStream_t stream, uint8_t* out_act_q8) {
+    k_rx_rmsnorm_sum<<<T, 256, 0, stream>>>(a, b, w, out, H, eps, out_act_q8, out_act_q8 ? nc_act_img_col_bytes(H) : 0,
+                                             out_act_q8 ? nc_act_img_dsz(H) : 0);
+}
+#endif
+
 __global__ void k_layernorm_bf16(const __nv_bfloat16* __restrict__ in,
                                  const __nv_bfloat16* __restrict__ w,
                                  const __nv_bfloat16* __restrict__ b,
@@ -3881,6 +3936,16 @@ __device__ __forceinline__ uint32_t nc_prmt_u32(uint32_t a, uint32_t b, uint32_t
 }
 #endif
 
+// Expert output accumulation. The accumulator is always coarse-grained VRAM, so gfx1101 can use the hardware float add;
+// HIP lowers a plain atomicAdd(float*) to a compare-and-swap loop.
+__device__ __forceinline__ void nc_accum_f32(float* p, float v) {
+#if defined(NC_GFX1101) && defined(STRATA_USE_HIP)
+    unsafeAtomicAdd(p, v);
+#else
+    atomicAdd(p, v);
+#endif
+}
+
 __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8(uint32_t packed, uint4 xv) {
 #if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__)
     // Exact 3-instruction prmt.b32 branchless E2M1 -> 2*BF16 LUT (0 divergence across all 16 nibbles)
@@ -4006,7 +4071,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_batched(
     acc = warp_reduce_sum(acc);
     if (lane == 0) {
         int tok = tok_idx[task_i];
-        atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], acc * weights[task_i]);
+        nc_accum_f32(&latent_accum[(int64_t)tok * latent_dim + row], acc * weights[task_i]);
     }
 }
 
@@ -4201,7 +4266,7 @@ __global__ void __launch_bounds__(128, 4) k_mxfp4_w2_accum_grouped(
         if (lane == 0) {
             int tok = group_tok_ids[grp.tok_offset + m];
             float wt = group_weights[grp.tok_offset + m];
-            atomicAdd(&latent_accum[(int64_t)tok * latent_dim + row], s * wt);
+            nc_accum_f32(&latent_accum[(int64_t)tok * latent_dim + row], s * wt);
         }
     }
 }
@@ -4702,7 +4767,41 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 // RDNA3 wave32: each half-wave replicates the 16 inputs. Lane i writes
 // column i%16 and the even/odd token rows of a 16x16 output tile.
 // E2M1 * E8M0 is exactly representable in BF16 for the model's scales.
-template<bool Down, int K, int N>
+//
+// The eight magnitudes {0,.5,1,1.5,2,3,4,6} of a block are kept as BF16 with the block exponent already added, split in low and
+// high bytes, so one byte permute looks up four weights.
+struct NcRxLut { uint32_t lo0, lo1, hi0, hi1; };
+
+__device__ __forceinline__ NcRxLut nc_rx_lut(uint32_t e) {
+    using U2 = unsigned short __attribute__((ext_vector_type(2)));
+    if (e < 2) return {0, 0, 0, 0};   // zero block (or below the BF16 normal range)
+    const uint32_t d = ((e - 127u) << 7) & 0xffffu;
+    const U2 dd = __builtin_bit_cast(U2, d * 0x10001u);
+    const uint32_t p0 = 0x3F000000u + (d << 16);   // 0 stays 0
+    const uint32_t p1 = __builtin_bit_cast(uint32_t, (U2)(__builtin_bit_cast(U2, 0x3FC03F80u) + dd));
+    const uint32_t p2 = __builtin_bit_cast(uint32_t, (U2)(__builtin_bit_cast(U2, 0x40404000u) + dd));
+    const uint32_t p3 = __builtin_bit_cast(uint32_t, (U2)(__builtin_bit_cast(U2, 0x40C04080u) + dd));
+    return {__builtin_amdgcn_perm(p1, p0, 0x06040200u), __builtin_amdgcn_perm(p3, p2, 0x06040200u),
+            __builtin_amdgcn_perm(p1, p0, 0x07050301u), __builtin_amdgcn_perm(p3, p2, 0x07050301u)};
+}
+
+// 8 packed E2M1 weights -> 8 BF16 values in order (four dwords).
+__device__ __forceinline__ void nc_rx_decode8(uint32_t p, const NcRxLut& t, uint32_t* out) {
+    const uint32_t se = p & 0x07070707u, so = (p >> 4) & 0x07070707u;
+    const uint32_t le = __builtin_amdgcn_perm(t.lo1, t.lo0, se), lo = __builtin_amdgcn_perm(t.lo1, t.lo0, so);
+    const uint32_t he = __builtin_amdgcn_perm(t.hi1, t.hi0, se) | ((p & 0x08080808u) << 4);
+    const uint32_t ho = __builtin_amdgcn_perm(t.hi1, t.hi0, so) | (p & 0x80808080u);
+    const uint32_t e0 = __builtin_amdgcn_perm(he, le, 0x05010400u), e1 = __builtin_amdgcn_perm(he, le, 0x07030602u);
+    const uint32_t o0 = __builtin_amdgcn_perm(ho, lo, 0x05010400u), o1 = __builtin_amdgcn_perm(ho, lo, 0x07030602u);
+    out[0] = __builtin_amdgcn_perm(o0, e0, 0x05040100u);
+    out[1] = __builtin_amdgcn_perm(o0, e0, 0x07060302u);
+    out[2] = __builtin_amdgcn_perm(o1, e1, 0x05040100u);
+    out[3] = __builtin_amdgcn_perm(o1, e1, 0x07060302u);
+}
+
+// KSplit > 1 divides the K columns over KSplit workgroups. Only the down projection may do this: its output is a sum, added
+// atomically. One workgroup per 64 rows left most of the GPU idle there (768 rows, 256 dependent steps each).
+template<bool Down, int K, int N, int KSplit>
 __global__ void nc_rx_expert_tile(
         const __nv_bfloat16* __restrict__ x, const GpuExpertGroup* groups,
         const int32_t* ids, const float* weights, __nv_bfloat16* inter,
@@ -4712,8 +4811,10 @@ __global__ void nc_rx_expert_tile(
     using F8 = float __attribute__((ext_vector_type(8)));
     const GpuExpertGroup g = groups[blockIdx.y];
     const int lo = threadIdx.x & 15, hi = (threadIdx.x >> 4) & 1;
-    const int row = blockIdx.x * 64 + (threadIdx.x >> 5) * 16 + lo;
-    static_assert(N % 64 == 0 && K % 32 == 0);
+    const int row = (blockIdx.x / KSplit) * 64 + (threadIdx.x >> 5) * 16 + lo;
+    constexpr int KPart = K / KSplit;
+    static_assert(N % 64 == 0 && KPart % 32 == 0 && (Down || KSplit == 1));
+    const int k0 = (blockIdx.x % KSplit) * KPart;
     const auto* wp = (Down ? g.w2_packed : g.w1_packed) + row * (K / 2);
     const auto* sp = (Down ? g.w2_scale : g.w1_scale) + row * (K / 32);
     for (int base = 0; base < g.count; base += 16) {
@@ -4721,24 +4822,26 @@ __global__ void nc_rx_expert_tile(
         const bool valid = base + lo < g.count;
         const int tok = valid ? (Down ? off + lo : ids[off + lo]) : 0;
         F8 acc = {};
-        #pragma unroll 2
-        for (int k = 0; k < K; k += 16) {
-            B16 a = {}, b;
-            if (valid) __builtin_memcpy(&a, x + (int64_t)tok * K + k, sizeof(a));
-            uint64_t bits;
-            __builtin_memcpy(&bits, wp + k / 2, sizeof(bits));
-            const float scale = 0.5f * d_e8m0_to_f32(sp[k / 32]);
+        for (int blk = k0; blk < k0 + KPart; blk += 32) {
+            const NcRxLut lut = nc_rx_lut(sp[blk / 32]);
             #pragma unroll
-            for (int j = 0; j < 16; ++j)
-                b[j] = (__bf16)(scale * d_e2m1_2x_reg((uint32_t)(bits >> (j * 4))));
-            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+            for (int k = blk; k < blk + 32; k += 16) {
+                B16 a = {}, b;
+                if (valid) __builtin_memcpy(&a, x + (int64_t)tok * K + k, sizeof(a));
+                uint32_t bits[2], dec[8];
+                __builtin_memcpy(bits, wp + k / 2, sizeof(bits));
+                nc_rx_decode8(bits[0], lut, dec);
+                nc_rx_decode8(bits[1], lut, dec + 4);
+                __builtin_memcpy(&b, dec, sizeof(b));
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+            }
         }
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
             const int t = j * 2 + hi;
             if (base + t >= g.count) continue;
             if constexpr (Down)
-                atomicAdd(out + (int64_t)ids[off+t] * N + row, acc[j] * weights[off+t]);
+                nc_accum_f32(out + (int64_t)ids[off+t] * N + row, acc[j] * weights[off+t]);
             else
                 inter[(int64_t)(off+t) * N + row] =
                     nc_f32_to_bf16_dev(d_clamped_relu2(acc[j], clamp, inv));
@@ -4747,6 +4850,37 @@ __global__ void nc_rx_expert_tile(
 #else
     __builtin_trap();
 #endif
+}
+#endif
+
+#if defined(NC_GFX1101)
+// Turns w2 from the column layout used in RAM (nc_mxfp4_w2_to_columns) into rows + scales. One block = 32 columns of one
+// expert, one thread = 8 rows.
+__global__ void k_rx_w2_from_columns(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
+                                     size_t src_stride, size_t dst_stride, int N, int K) {
+    const int b = blockIdx.x, n0 = threadIdx.x * 8, nblk = K >> 5;
+    const uint8_t* sc = src + blockIdx.y * src_stride + (size_t)b * N * 17u;
+    uint8_t* rows = dst + blockIdx.y * dst_stride;
+    uint8_t* scales = rows + (size_t)N * (K >> 1);
+    const uint32_t* col = reinterpret_cast<const uint32_t*>(sc + N + (n0 >> 1));
+    uint32_t c[32];
+    for (int k = 0; k < 32; ++k) c[k] = col[k * (N >> 3)];
+    for (int r = 0; r < 8; ++r) {
+        uint32_t* out = reinterpret_cast<uint32_t*>(rows + (size_t)(n0 + r) * (K >> 1) + b * 16);
+        for (int w = 0; w < 4; ++w) {
+            uint32_t v = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) v |= ((c[w * 8 + i] >> (4 * r)) & 15u) << (4 * i);
+            out[w] = v;
+        }
+        scales[(size_t)(n0 + r) * nblk + b] = sc[n0 + r];
+    }
+}
+
+void nc_rx_w2_from_columns(const uint8_t* src, uint8_t* dst, size_t src_stride, size_t dst_stride, int n_experts,
+                           int latent_dim, int inter_dim, cudaStream_t stream) {
+    k_rx_w2_from_columns<<<dim3(inter_dim >> 5, n_experts), latent_dim / 8, 0, stream>>>(
+        src, dst, src_stride, dst_stride, latent_dim, inter_dim);
 }
 #endif
 
@@ -4761,9 +4895,9 @@ void nc_mxfp4_experts_gpu_grouped(
 #if defined(STRATA_USE_HIP)
 #if defined(NC_GFX1101)
     if (use_tc && latent_dim == 768 && inter_dim == 4096) {
-        nc_rx_expert_tile<false,768,4096><<<dim3(64,n_groups),128,0,stream>>>(
+        nc_rx_expert_tile<false,768,4096,1><<<dim3(64,n_groups),128,0,stream>>>(
             latent_in,d_groups,d_group_tok_ids,nullptr,inter_scratch,nullptr,clamp_scale,1.0f/clamp_scale);
-        nc_rx_expert_tile<true,4096,768><<<dim3(12,n_groups),128,0,stream>>>(
+        nc_rx_expert_tile<true,4096,768,16><<<dim3(12*16,n_groups),128,0,stream>>>(
             inter_scratch,d_groups,d_group_tok_ids,d_group_weights,nullptr,latent_accum,0,0);
         return;
     }

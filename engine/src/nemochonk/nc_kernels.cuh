@@ -306,6 +306,14 @@ void nc_mxfp4_w1_act_grouped(
     __nv_bfloat16* inter_out,
     int latent_dim, int inter_dim, float clamp_scale, cudaStream_t stream);
 
+#if defined(NC_GFX1101)
+void nc_rx_latent_out(const __nv_bfloat16* in, float* out_f32, float* accum, int n, cudaStream_t stream);
+void nc_rx_rmsnorm_sum(const float* a, const float* b, const __nv_bfloat16* w, __nv_bfloat16* out, int T, int H, float eps,
+                       cudaStream_t stream, uint8_t* out_act_q8);
+// w2 of n_experts from the column layout of the host copies to rows followed by scales.
+void nc_rx_w2_from_columns(const uint8_t* src, uint8_t* dst, size_t src_stride, size_t dst_stride, int n_experts,
+                           int latent_dim, int inter_dim, cudaStream_t stream);
+#endif
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,

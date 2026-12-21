@@ -3,6 +3,7 @@
 // Zero static initializers, called strictly behind runtime CPUID check (nc_cpu_has_avx2()).
 #include "nc_cpu_mxfp4.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -159,23 +160,91 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
 #endif
 }
 
+void nc_mxfp4_columns_accum_avx2_impl(const uint8_t* w2, const float* x, float wt, int N, int b0, int b1,
+                                      float* out) noexcept {
+#if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    const size_t half = static_cast<size_t>(N >> 1), bb = nc_mxfp4_column_block_bytes(N);
+    const __m128i lut_2x = _mm_setr_epi8(
+        0, 1, 2, 3, 4, 6, 8, 12,
+        0, -1, -2, -3, -4, -6, -8, -12);
+    const __m128i mask_lo = _mm_set1_epi8(0x0F);
+    const __m256 vwt = _mm256_set1_ps(0.5f * wt);
+    auto active = [&](int b) {
+        const __m256 z = _mm256_setzero_ps();
+        const float* xb = x + (b << 5);
+        uint32_t m = 0;
+        for (int j = 0; j < 4; ++j)
+            m |= static_cast<uint32_t>(_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(xb + 8 * j), z, _CMP_NEQ_UQ))) << (8 * j);
+        return m;
+    };
+    // The hardware prefetcher cannot follow the active columns, but the list is known in advance.
+    constexpr int AHEAD = 3;
+    auto fetch = [&](int b) {
+        uint32_t m = active(b);
+        if (!m) return;
+        const uint8_t* sc = w2 + static_cast<size_t>(b) * bb;
+        for (int i = 0; i < N; i += 64) _mm_prefetch(reinterpret_cast<const char*>(sc + i), _MM_HINT_T0);
+        for (; m; m &= m - 1) {
+            const uint8_t* col = sc + N + static_cast<size_t>(std::countr_zero(m)) * half;
+            for (size_t i = 0; i < half; i += 64) _mm_prefetch(reinterpret_cast<const char*>(col + i), _MM_HINT_T0);
+        }
+    };
+    for (int b = b0; b < b1 && b < b0 + AHEAD; ++b) fetch(b);
+    for (int b = b0; b < b1; ++b) {
+        if (b + AHEAD < b1) fetch(b + AHEAD);
+        const uint8_t* cols[32];
+        __m256 vx[32];
+        int nz = 0;
+        const uint8_t* sc = w2 + static_cast<size_t>(b) * bb;
+        for (uint32_t m = active(b); m; m &= m - 1) {
+            const int k = std::countr_zero(m);
+            cols[nz] = sc + N + static_cast<size_t>(k) * half;
+            vx[nz++] = _mm256_set1_ps(x[(b << 5) + k]);
+        }
+        if (nz == 0) continue;
+        for (int n = 0; n < N; n += 32) {
+            __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
+            for (int i = 0; i < nz; ++i) {
+                const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cols[i] + (n >> 1)));
+                const __m128i lo = _mm_shuffle_epi8(lut_2x, _mm_and_si128(raw, mask_lo));
+                const __m128i hi = _mm_shuffle_epi8(lut_2x, _mm_and_si128(_mm_srli_epi16(raw, 4), mask_lo));
+                const __m128i q0 = _mm_unpacklo_epi8(lo, hi), q1 = _mm_unpackhi_epi8(lo, hi);
+                a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0)), vx[i], a0);
+                a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q0, 8))), vx[i], a1);
+                a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1)), vx[i], a2);
+                a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q1, 8))), vx[i], a3);
+            }
+            auto add = [&](int o, __m256 a) {   // scale 2^(e-127) from its exponent byte, e = 0 is zero
+                const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sc + n + o)));
+                const __m256 s = _mm256_mul_ps(_mm256_castsi256_ps(_mm256_slli_epi32(e, 23)), vwt);
+                _mm256_storeu_ps(out + n + o, _mm256_fmadd_ps(a, s, _mm256_loadu_ps(out + n + o)));
+            };
+            add(0, a0); add(8, a1); add(16, a2); add(24, a3);
+        }
+    }
+#else
+    (void)w2; (void)x; (void)wt; (void)N; (void)b0; (void)b1; (void)out;
+#endif
+}
+
 #ifdef NC_GFX1101
-// The DMA source is read by the GPU next, not the CPU. Avoid cache
-// allocation and writeback traffic for multi-MiB aligned copies.
-void nc_rx_stream_copy(uint8_t* dst, const uint8_t* src, size_t size) noexcept {
+// Copies cold experts into the DMA staging ring. The ring is small enough to stay in the L3, where the GPU's DMA reads find it:
+// plain stores, and the source is fetched around the L3. Non-temporal stores would cost a DRAM write and a DRAM read per byte.
+void nc_rx_stage_copy(uint8_t* dst, const uint8_t* src, size_t size) noexcept {
 #if defined(__AVX2__)
     if (!((uintptr_t(dst) | size) & 63)) {
         for (size_t offset = 0; offset < size; offset += 64) {
+            _mm_prefetch(reinterpret_cast<const char*>(src + offset + 1024), _MM_HINT_NTA);
             const auto* in = reinterpret_cast<const __m256i*>(src + offset);
             auto* out = reinterpret_cast<__m256i*>(dst + offset);
-            _mm256_stream_si256(out, _mm256_loadu_si256(in));
-            _mm256_stream_si256(out+1, _mm256_loadu_si256(in+1));
+            const __m256i a = _mm256_loadu_si256(in), b = _mm256_loadu_si256(in + 1);
+            _mm256_store_si256(out, a);
+            _mm256_store_si256(out + 1, b);
         }
-        _mm_sfence();
         return;
     }
 #endif
-    std::memcpy(dst,src,size);
+    std::memcpy(dst, src, size);
 }
 #endif
 

@@ -378,6 +378,64 @@ static bool test_grouped_cpu_mxfp4() {
     return rel < 1e-5;
 }
 
+// w2 by column (RAM copies on gfx1101): same result as w2 by row for 1 to 8 tokens, dense and sparse activations, zero scales
+// included; and the GPU conversion gives back every byte.
+static bool test_mxfp4_w2_columns() {
+    std::mt19937 rng(2718);
+    const int L = 768, I = 4096, X = 2;
+    const size_t w2_b = (size_t)L * (I / 2) + (size_t)L * (I / 32);
+    std::vector<uint8_t> w1p(I * (L/2)), w1s(I * (L/32)), rows(X * w2_b), cols(X * w2_b);
+    for (auto& b : w1p) b = (uint8_t)(rng() & 0xFF);
+    for (int x = 0; x < X; ++x) {
+        uint8_t* r = rows.data() + x * w2_b;
+        for (size_t i = 0; i < (size_t)L * (I/2); ++i) r[i] = (uint8_t)(rng() & 0xFF);
+        for (size_t i = (size_t)L * (I/2); i < w2_b; ++i) r[i] = (rng() % 16) ? (uint8_t)(120 + (rng() % 8)) : 0;
+        nc_mxfp4_w2_to_columns(r, r + (size_t)L * (I/2), cols.data() + x * w2_b, L, I);
+    }
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> lat(8 * L);
+    for (auto& v : lat) v = nd(rng);
+    CpuMxfp4Pool pool(4);
+    double worst = 0;
+    for (int keep : {100, 14, 1}) {   // percent of w1 rows that are not zero; half of those are cut by the ReLU
+        for (int r = 0; r < I; ++r) {
+            const bool on = (int)(rng() % 100) < keep;
+            for (int b = 0; b < L/32; ++b) w1s[(size_t)r * (L/32) + b] = on ? (uint8_t)(122 + (rng() % 6)) : 0;
+        }
+        for (int T = 1; T <= 8; ++T) {
+            CpuExpertGroup g[2];
+            for (int x = 0; x < X; ++x) {
+                g[x].w1_packed = w1p.data(); g[x].w1_scale = w1s.data();
+                g[x].w2_packed = rows.data() + x * w2_b; g[x].w2_scale = g[x].w2_packed + (size_t)L * (I/2);
+                g[x].count = T;
+                for (int t = 0; t < T; ++t) { g[x].token_idx[t] = T - 1 - t; g[x].weight[t] = 0.1f * (float)(t + x + 1); }
+            }
+            std::vector<float> a(T * L, 0.0f), b(T * L, 0.0f);
+            pool.run_groups(g, X, lat.data(), a.data(), T, L, I, 16.0f);
+            for (int x = 0; x < X; ++x) { g[x].w2_packed = cols.data() + x * w2_b; g[x].w2_scale = nullptr; g[x].w2_columns = true; }
+            pool.run_groups(g, X, lat.data(), b.data(), T, L, I, 16.0f);
+            double d = 0, n = 0;
+            for (size_t i = 0; i < a.size(); ++i) { d += ((double)a[i] - b[i]) * ((double)a[i] - b[i]); n += (double)a[i] * a[i]; }
+            worst = std::max(worst, n > 0 ? std::sqrt(d / n) : 1.0);
+        }
+    }
+    bool same = true;
+#if defined(NC_GFX1101)
+    uint8_t *d_src = nullptr, *d_dst = nullptr;
+    cudaMalloc(&d_src, X * w2_b); cudaMalloc(&d_dst, X * w2_b);
+    cudaMemcpy(d_src, cols.data(), X * w2_b, cudaMemcpyHostToDevice);
+    nc_rx_w2_from_columns(d_src, d_dst, w2_b, w2_b, X, L, I, nullptr);
+    std::vector<uint8_t> back(X * w2_b);
+    cudaMemcpy(back.data(), d_dst, X * w2_b, cudaMemcpyDeviceToHost);
+    cudaFree(d_src); cudaFree(d_dst);
+    same = back == rows;
+#endif
+    const bool ok = worst < 1e-5 && same;
+    std::printf("[%s] MXFP4 w2 by column vs by row: worst relative L2=%.2e, GPU conversion %s\n",
+                ok ? "PASS/CHECK" : "FAIL", worst, same ? "exact" : "DIFFERS");
+    return ok;
+}
+
 static bool test_grouped_gpu_vs_cpu_mxfp4() {
     // Verify 0B-SMEM uint4 grouped GPU MXFP4 (w1 8-lane + w2 32-lane) matches AVX2 CPU ref across 5 tokens!
     std::mt19937 rng(27182);
@@ -2969,7 +3027,8 @@ static bool test_decode_serve_path() {
 int main(int argc, char** argv) {
 #ifdef NC_GFX1101
     if (argc == 2 && !std::strcmp(argv[1],"--rx-check")) {
-        bool pass = test_mxfp4_cpu_gpu_parity() && test_grouped_gpu_vs_cpu_mxfp4() && test_grouped_cpu_mxfp4();
+        bool pass = test_mxfp4_cpu_gpu_parity() && test_grouped_gpu_vs_cpu_mxfp4() && test_grouped_cpu_mxfp4() &&
+                    test_mxfp4_w2_columns();
         for (int t : {1,7,8,9,16,17,31,32,63}) pass &= test_mxfp4_tc_grouped_parity(t);
         return pass ? 0 : 1;
     }
@@ -2987,6 +3046,7 @@ int main(int argc, char** argv) {
     ok &= test_fp8_block32_linear();
     ok &= test_prefill_bf16_f16_linear();
     ok &= test_grouped_cpu_mxfp4();
+    ok &= test_mxfp4_w2_columns();
     ok &= test_sk_gpu_vs_cpu_parity();
     ok &= test_parallel_moe_router();
     ok &= test_kquant_cuda_and_cpu_parity();

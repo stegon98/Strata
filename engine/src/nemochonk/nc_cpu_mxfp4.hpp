@@ -37,6 +37,7 @@ struct CpuExpertGroup {
     const uint8_t* w1_scale  = nullptr;  // MXFP4 w1 UE8M0 scales (null for K-quant / S_K)
     const uint8_t* w2_packed = nullptr;  // MXFP4 w2, K-quant w2, or S_K w2 bytes
     const uint8_t* w2_scale  = nullptr;  // MXFP4 w2 UE8M0 scales (null for K-quant / S_K)
+    bool w2_columns = false;             // w2_packed is in the column layout of nc_mxfp4_w2_to_columns (w2_scale unused)
     int count = 0;                       // 1..8 tokens hitting this expert
     int token_idx[8] = {};
     float weight[8]  = {};
@@ -70,6 +71,12 @@ void nc_f32_to_bf16_cpu(const float* src, uint16_t* dst, size_t n) noexcept;
 float nc_kquant_dot_q8_1_cpu(NcQuantType qt, const uint8_t* row, const NcCpuActQ8_1* act, int K) noexcept;
 void nc_kquant_row_multi_tok_cpu(NcQuantType qt, const uint8_t* row,
                                  const NcCpuActQ8_1* const* act_ptrs, int cnt, int K, float* out_m) noexcept;
+
+// MXFP4 w2 (N rows x K columns, scales per 32 columns) stored by column. The activation is a ReLU, so most of its K values are
+// zero, and with this layout their weights are never read from RAM. Same size as rows + scales. For each block of 32 columns:
+// N scale bytes, then 32 columns of N nibbles. N and K are multiples of 32.
+inline size_t nc_mxfp4_column_block_bytes(int N) { return static_cast<size_t>(N) * 17u; }
+void nc_mxfp4_w2_to_columns(const uint8_t* packed, const uint8_t* scale, uint8_t* dst, int N, int K) noexcept;
 
 class CpuMxfp4Pool {
 public:
@@ -164,6 +171,8 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
                                    const float* x, int K, float out4[4]) noexcept;
 void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
                                       const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept;
+void nc_mxfp4_columns_accum_avx2_impl(const uint8_t* w2, const float* x, float wt, int N, int b0, int b1,
+                                      float* out) noexcept;
 
 void nc_quant_f32_to_q8_1_avx2_impl(const float* x, NcCpuActQ8_1* out, int K) noexcept;
 void nc_q4k_row_multi_tok_avx2_impl(const uint8_t* row, const NcCpuActQ8_1* const* act_ptrs,

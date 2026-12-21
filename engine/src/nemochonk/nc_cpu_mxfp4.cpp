@@ -757,6 +757,51 @@ void CpuMxfp4Pool::worker_loop(int tid) {
     }
 }
 
+void nc_mxfp4_w2_to_columns(const uint8_t* packed, const uint8_t* scale, uint8_t* dst, int N, int K) noexcept {
+    const size_t rb = static_cast<size_t>(K >> 1), nblk = static_cast<size_t>(K >> 5), half = static_cast<size_t>(N >> 1);
+    for (size_t b = 0; b < nblk; ++b) {
+        uint8_t* sc = dst + b * nc_mxfp4_column_block_bytes(N);
+        uint8_t* col = sc + N;
+        for (int n = 0; n < N; ++n) sc[n] = scale[static_cast<size_t>(n) * nblk + b];
+        for (size_t h = 0; h < half; ++h) {
+            const uint8_t* r0 = packed + 2 * h * rb + b * 16;
+            const uint8_t* r1 = r0 + rb;
+            for (size_t j = 0; j < 16; ++j) {
+                col[(2 * j) * half + h]     = static_cast<uint8_t>((r0[j] & 15u) | (r1[j] << 4));
+                col[(2 * j + 1) * half + h] = static_cast<uint8_t>((r0[j] >> 4) | (r1[j] & 0xF0u));
+            }
+        }
+    }
+}
+
+namespace {
+
+// out[n] += wt * sum_k w[n][k] * x[k] over column blocks [b0, b1), reading only the columns with x[k] != 0.
+void mxfp4_columns_accum(bool use_avx2, const uint8_t* w2, const float* x, float wt, int N, int b0, int b1,
+                         float* out) noexcept {
+#if defined(NC_HAVE_AVX2_TU)
+    if (use_avx2) { nc_mxfp4_columns_accum_avx2_impl(w2, x, wt, N, b0, b1, out); return; }
+#endif
+    (void)use_avx2;
+    static constexpr int8_t lut_2x[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+    for (int b = b0; b < b1; ++b) {
+        const uint8_t* sc = w2 + static_cast<size_t>(b) * nc_mxfp4_column_block_bytes(N);
+        for (int k = 0; k < 32; ++k) {
+            const float v = x[b * 32 + k];
+            if (v == 0.0f) continue;
+            const uint8_t* col = sc + N + static_cast<size_t>(k) * (N >> 1);
+            for (int n = 0; n < N; ++n) {
+                const uint32_t bits = static_cast<uint32_t>(sc[n]) << 23;
+                float scale;
+                std::memcpy(&scale, &bits, 4);
+                out[n] += wt * 0.5f * scale * v * lut_2x[(col[n >> 1] >> ((n & 1) * 4)) & 15];
+            }
+        }
+    }
+}
+
+}  // namespace
+
 void CpuMxfp4Pool::run_single_range(int tid) {
     const int p = phase_.load(std::memory_order_relaxed);
     const int n_groups = cur_n_groups_;
@@ -913,7 +958,14 @@ void CpuMxfp4Pool::run_single_range(int tid) {
             const int cnt = grp.count;
             const int ioff = grp_inter_off_[g_i];
 
-            if (grp.fmt == ExpertFmt::MXFP4) {
+            if (grp.w2_columns) {
+                // The tiles split the columns here, not the rows.
+                const int nblk = I >> 5, tile = w % tiles_per_grp;
+                const int b0 = tile * nblk / tiles_per_grp, b1 = (tile + 1) * nblk / tiles_per_grp;
+                for (int m = 0; m < cnt; ++m)
+                    mxfp4_columns_accum(use_avx2_, grp.w2_packed, inter_buf_.data() + static_cast<size_t>(ioff + m) * I,
+                                        grp.weight[m], H, b0, b1, my_out + static_cast<size_t>(grp.token_idx[m]) * H);
+            } else if (grp.fmt == ExpertFmt::MXFP4) {
                 if (cnt == 1) {
                     const float* x = inter_buf_.data() + static_cast<size_t>(ioff) * I;
                     float* dst = my_out + static_cast<size_t>(grp.token_idx[0]) * H;
