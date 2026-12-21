@@ -2,6 +2,7 @@
 // Supports Mistral 5 NemoChonk-Nano-95B AND NemoChonk-Flash-422B (BF16 + FP8-E4M3 block-32 dense,
 // MXFP4 + Strata S4_K/S3_K/S2_K routed experts, GDP, DSA MQA, Wide Residual, MTP).
 #include "nc_engine.hpp"
+#include "nc_lora.hpp"
 #include "nc_elastic.hpp"
 #define NC_MMPROJ_STB_IMPL
 #include "nc_mmproj.hpp"
@@ -21,6 +22,10 @@
 #include <unordered_set>
 
 namespace strata::nemochonk {
+
+#if defined(NC_GFX1101) && defined(NC_HAVE_AVX2_TU)
+void nc_rx_stream_copy(uint8_t*, const uint8_t*, size_t) noexcept;
+#endif
 
 // Tensor-core (nvcuda::wmma) kernels exist only for NVIDIA sm_80+. HIP reports gfx906 as "sm_90" (major 9), so a plain
 // sm_version >= 80 check would select kernels that are compiled out (empty bodies) on HIP: always false there.
@@ -308,6 +313,10 @@ struct GpuCtx {
 
     // Ping-pong PCIe staging buffers for GPU prefill of cold host-RAM experts (sm_80+, auto-gated by H2D BW)
     static constexpr int COLD_STAGE_BUFS = 2;
+    bool rx_wmma = false;
+    int rx_pcie_pct = 0;
+    int rx_min_reuse = 3;
+    uint64_t rx_transfers = 0, rx_bytes = 0;
     int             cold_stage_slots = 0;
     int             cold_stage_cur = 0;
     int             cold_stage_min_t = 512;
@@ -473,6 +482,10 @@ struct GpuCtx {
             d_cold_stage[i] = nullptr; d_cold_groups[i] = nullptr;
             d_cold_tok[i] = nullptr; d_cold_wt[i] = nullptr;
         }
+        if (rx_wmma && cold_stage_slots)
+            std::fprintf(stderr, "[nc] gfx1101 PCIe: %llu expert transfers, %.2f MiB\n",
+                         (unsigned long long)rx_transfers, double(rx_bytes)/(1u<<20));
+        rx_transfers = rx_bytes = 0;
         cold_stage_slots = 0;
         for (void* p : allocs) cudaFree(p);
         allocs.clear();
@@ -630,6 +643,8 @@ struct PeerCtx {
 struct NcEngine::Impl {
     SafetensorsDir st;
     NcGgufDir gguf;
+    NcLoraAdapter lora;
+    size_t lora_bound = 0;
     NcGgufDir mtp_gguf;
     NcMmprojEncoder mmproj;
     bool is_gguf = false;
@@ -1589,6 +1604,23 @@ struct NcEngine::Impl {
         out.K = K;
         const GgufTensorInfo* ti = src.find(name);
         if (!ti) { err = "missing GGUF linear weight: " + name; return false; }
+        if (&src == &gguf && !lora.pairs.empty()) {
+            auto it = lora.pairs.find(name);
+            if (it != lora.pairs.end()) {
+                const auto& p = it->second;
+                if (p.k != K || p.n != N) { err = "LoRA engine shape mismatch: " + name; return false; }
+                if (p.scale != 0) {
+                    float* ab = g.dev_alloc<float>(p.a.size() + p.b.size(), err);
+                    if (!ab) return false;
+                    NC_CUDA_CHECK(cudaMemcpy(ab, p.a.data(), p.a.size()*sizeof(float), cudaMemcpyHostToDevice));
+                    NC_CUDA_CHECK(cudaMemcpy(ab + p.a.size(), p.b.data(), p.b.size()*sizeof(float), cudaMemcpyHostToDevice));
+                    out.lora_ab = ab;
+                    out.lora_rank = p.rank;
+                    out.lora_scale = p.scale;
+                }
+                ++lora_bound;
+            }
+        }
         NcQuantType qt = ti->qtype;
         if (qt == NcQuantType::UNKNOWN) {
             err = "unsupported GGUF dtype " + std::to_string(ti->gguf_type) + " for " + name;
@@ -2545,7 +2577,8 @@ struct NcEngine::Impl {
             const bool mxfp4_tc_shape = (!m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4 &&
                                          (cfg.expert_latent_dim & 31) == 0 && (cfg.expert_hidden_dim & 31) == 0);
             const size_t base_gpu_g = (cfg.expert_latent_dim > 1024) ? 4 : 8;
-            const size_t max_gpu_g  = (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
+            const size_t max_gpu_g = T >= 32 && mxfp4_tc_shape && g.rx_wmma ? 16 :
+                                     (T >= 32 && nc_tc_ok(g.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
             const size_t max_peer_g = (T >= 32 && peer.active() && nc_tc_ok(peer.sm_version) && mxfp4_tc_shape) ? 64 : base_gpu_g;
 
             GpuGroupPacket* hgp = nullptr;
@@ -2577,6 +2610,28 @@ struct NcEngine::Impl {
                 (T >= g.cold_stage_min_t) && g.cold_stage_slots > 0 && nc_tc_ok(g.sm_version) &&
                 !m.pinned_mxfp4_no_host && !m.slices.empty() &&
                 (m.slices[0].fmt == ExpertFmt::MXFP4 || m.slices[0].fmt == ExpertFmt::KQUANT);
+            // Only stage the most reused cold experts. A pinned hot slot can
+            // have no host copy, so validate the entire contiguous slice.
+            std::vector<uint8_t> rx_stage;
+            if (g.rx_wmma && mxfp4_tc_shape && g.cold_stage_slots && T >= g.cold_stage_min_t && m.host_arena) {
+                std::vector<int> candidates;
+                int cold = 0;
+                for (int e = 0; e < E; ++e) {
+                    const auto& sl = m.slices[e];
+                    if (cpu_buckets[e].empty()) continue;
+                    ++cold;
+                    if ((int)cpu_buckets[e].size() >= g.rx_min_reuse && sl.fmt == ExpertFmt::MXFP4 &&
+                        sl.w1_off <= m.host_arena_bytes && m.eb.total() <= m.host_arena_bytes - sl.w1_off &&
+                        sl.s1_off == sl.w1_off + m.eb.w1_packed && sl.w2_off == sl.s1_off + m.eb.w1_scale &&
+                        sl.s2_off == sl.w2_off + m.eb.w2_packed)
+                        candidates.push_back(e);
+                }
+                const int take = std::min((int)candidates.size(), (cold*g.rx_pcie_pct+99)/100);
+                std::partial_sort(candidates.begin(), candidates.begin()+take, candidates.end(),
+                    [&](int a,int b) { return cpu_buckets[a].size() > cpu_buckets[b].size(); });
+                rx_stage.resize(E);
+                for (int i = 0; i < take; ++i) rx_stage[candidates[i]] = 1;
+            }
             for (int e = 0; e < E; ++e) {
                 const auto& gb = gpu_buckets[(size_t)e];
                 if (!gb.empty()) {
@@ -2622,7 +2677,7 @@ struct NcEngine::Impl {
                 }
                 auto& cb = cpu_buckets[(size_t)e];
                 if (!cb.empty()) {
-                    if (use_pcie_cold && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
+                    if ((use_pcie_cold || (!rx_stage.empty() && rx_stage[e])) && (m.slices[(size_t)e].fmt == ExpertFmt::MXFP4 || m.slices[(size_t)e].fmt == ExpertFmt::KQUANT)) {
                         plan.cold_pcie.push_back({e, std::move(cb)});
                     } else {
                         for (size_t i = 0; i < cb.size(); i += 8) {
@@ -2840,20 +2895,27 @@ struct NcEngine::Impl {
                     g.d_latent_in, dg_grps, plan.n_gpu_groups,
                     dg_toks, dg_wts, g.d_moe_inter, g.d_latent_accum,
                     L, I, cfg.clamp_scale, g.stream,
-                    (T >= 32 && nc_tc_ok(g.sm_version) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
+                    (T >= 32 && (nc_tc_ok(g.sm_version) || g.rx_wmma) && !m.slices.empty() && m.slices[0].fmt == ExpertFmt::MXFP4));
             }
         }
 
         // Stream cold host-RAM experts over PCIe into ping-pong GPU staging and run on WMMA TC (overlaps with Peer GPU!)
         if (!plan.cold_pcie.empty()) {
             const bool mxfp4_tc_shape = (!m.is_kquant && (L & 31) == 0 && (I & 31) == 0);
-            const size_t max_cg = m.is_kquant ? ((L > 1024) ? 4u : 8u) : (mxfp4_tc_shape ? 64u : 8u);
+            const size_t max_cg = g.rx_wmma ? 16u : m.is_kquant ? ((L > 1024) ? 4u : 8u) : (mxfp4_tc_shape ? 64u : 8u);
             const int n_total = (int)plan.cold_pcie.size();
             for (int base = 0; base < n_total; base += g.cold_stage_slots) {
                 const int buf = g.cold_stage_cur;
                 g.cold_stage_cur ^= 1;
                 const int n_exp = std::min(g.cold_stage_slots, n_total - base);
-                cudaEventSynchronize(g.ev_cold_compute[buf]);
+                if (g.rx_wmma) {
+                    // Host memory can be refilled once DMA is done. Only the
+                    // copy stream waits for the last reader of the VRAM slot.
+                    cudaEventSynchronize(g.ev_cold_copy[buf]);
+                    cudaStreamWaitEvent(g.copy_stream,g.ev_cold_compute[buf],0);
+                    g.rx_transfers += n_exp;
+                    g.rx_bytes += (size_t)n_exp * m.eb.total();
+                } else cudaEventSynchronize(g.ev_cold_compute[buf]);
 
                 int c_grps = 0, c_toks = 0;
                 uint8_t* h_stage_base = g.h_cold_stage[buf];
@@ -2862,7 +2924,12 @@ struct NcEngine::Impl {
                     const int e = plan.cold_pcie[(size_t)(base + si)].first;
                     const auto& toks = plan.cold_pcie[(size_t)(base + si)].second;
                     const size_t off = (size_t)si * m.eb.total();
-                    std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+#if defined(NC_GFX1101) && defined(NC_HAVE_AVX2_TU)
+                    if (g.rx_wmma && nc_cpu_has_avx2())
+                        nc_rx_stream_copy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
+                    else
+#endif
+                        std::memcpy(h_stage_base + off, m.host_w1_p(e), m.eb.total());
                     const uint8_t* dw1_p = d_stage_base + off;
                     const uint8_t* dw1_s = dw1_p + m.eb.w1_packed;
                     const uint8_t* dw2_p = dw1_s + m.eb.w1_scale;
@@ -3196,9 +3263,14 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
     auto t0 = std::chrono::steady_clock::now();
 
     impl_->is_gguf = NcGgufDir::is_gguf_path(opts.model_dir);
+    if (!opts.lora_path.empty() && !impl_->is_gguf) {
+        err = "LoRA requires a GGUF base model";
+        return false;
+    }
     if (impl_->is_gguf) {
         if (!impl_->gguf.open(opts.model_dir, err)) return false;
         if (!parse_nc_config_from_gguf(impl_->gguf, cfg_, err)) return false;
+        if (!impl_->lora.load(impl_->gguf, opts.lora_path, opts.lora_scale, err)) return false;
     } else {
         if (!parse_nc_config(opts.model_dir + "/params.json", cfg_, err)) return false;
         if (!impl_->st.open(opts.model_dir, err)) return false;
@@ -3304,6 +3376,18 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         NC_CUDA_CHECK(cudaGetDeviceProperties(&prop, g.dev_id));
         g.dev_name = prop.name;
         g.sm_version = nc_device_sm_version(g.dev_id);
+#if defined(NC_GFX1101) && defined(STRATA_USE_HIP)
+        g.rx_wmma = !std::strncmp(prop.gcnArchName, "gfx1101", 7) && prop.warpSize == 32 &&
+                    n_gpus == 1 && opts.peer_device < 0 &&
+                    cfg_.expert_latent_dim == 768 && cfg_.expert_hidden_dim == 4096;
+        if (g.rx_wmma) {
+            const char* pct = std::getenv("STRATA_NC_PCIE_PERCENT");
+            const char* reuse = std::getenv("STRATA_NC_PCIE_MIN_REUSE");
+            g.rx_pcie_pct = pct ? std::clamp(std::atoi(pct),0,100) : 5;
+            g.rx_min_reuse = reuse ? std::max(1,std::atoi(reuse)) : 6;
+            std::fprintf(stderr, "[nc] gfx1101 MXFP4 WMMA BF16/FP32 active\n");
+        }
+#endif
         g.has_bf16_tc = nc_device_has_bf16_tc(g.dev_id);
         size_t fb = 0, tb = 0;
         cudaMemGetInfo(&fb, &tb);
@@ -3694,6 +3778,13 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         placement_.dense_gib[(size_t)gi] += (double)used_b / (1024.0 * 1024.0 * 1024.0);
     }
 
+    if (impl_->lora_bound != impl_->lora.pairs.size()) {
+        err = "LoRA: one or more projections were not loaded into the trunk";
+        return false;
+    }
+    if (impl_->lora_bound)
+        std::fprintf(stderr, "[nc] LoRA: %zu projections %s\n", impl_->lora_bound,
+                     opts.lora_scale == 0 ? "bypassed" : "active");
     {
         auto& gl = impl_->gpus[(size_t)(n_gpus - 1)];
         NC_CUDA_CHECK(cudaSetDevice(gl.dev_id));
@@ -3822,7 +3913,11 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
         const int pcie_cold_mode = pcie_cold_env ? std::atoi(pcie_cold_env) : -1; // -1=auto, 0=off, 1=force
         bool enable_cold_stage = false;
         int cold_min_t = 32;
-        if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
+        if (g.rx_wmma && pcie_cold_mode != 0 && g.rx_pcie_pct && impl_->max_eb_total > 0) {
+            const char* min_t = std::getenv("STRATA_NC_PCIE_MIN_T");
+            cold_min_t = min_t ? std::max(32, std::atoi(min_t)) : 32;
+            enable_cold_stage = Tmax >= cold_min_t;
+        } else if (Tmax >= 32 && nc_tc_ok(g.sm_version) && impl_->max_eb_total > 0 && !impl_->blocks.empty()) {
             if (pcie_cold_mode > 0) {
                 enable_cold_stage = true;
                 cold_min_t = 32;
@@ -3894,10 +3989,16 @@ bool NcEngine::load(const NcEngineOpts& opts, std::string& err) {
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_copy[bi], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventCreateWithFlags(&g.ev_cold_compute[bi], cudaEventDisableTiming));
                 NC_CUDA_CHECK(cudaEventRecord(g.ev_cold_compute[bi], g.stream));
+                if (g.rx_wmma) NC_CUDA_CHECK(cudaEventRecord(g.ev_cold_copy[bi], g.copy_stream));
             }
             if (ok_cold) {
                 g.cold_stage_slots = cslots;
                 g.cold_stage_min_t = cold_min_t;
+                if (g.rx_wmma)
+                    std::fprintf(stderr,"[nc] gfx1101 PCIe staging: 2x%d, T>=%d, reuse>=%d, cap=%d%%\n",
+                                 cslots,cold_min_t,g.rx_min_reuse,g.rx_pcie_pct);
+            } else if (g.rx_wmma) {
+                std::fprintf(stderr,"[nc] PCIe buffers unavailable, keeping cold experts on CPU\n");
             }
         }
     }

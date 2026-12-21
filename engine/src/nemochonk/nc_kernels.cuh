@@ -131,6 +131,9 @@ struct NcLinearWeight {
     int            N      = 0;
     int            K      = 0;
     bool           is_fp8 = false;        // kept in sync with qtype == FP8_B32 for unit tests
+    const float*   lora_ab = nullptr;    // row-major A[rank,K] followed by B[N,rank]
+    int            lora_rank = 0;
+    float          lora_scale = 0;
 };
 
 // Dispatch ANY NcLinearWeight type (optional pre-quantized Q8_1 activation image A_act_img + scratch act_scratch)

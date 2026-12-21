@@ -159,8 +159,30 @@ void nc_mxfp4_gemv_4rows_avx2_impl(const uint8_t* packed_base, size_t packed_str
 #endif
 }
 
-void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
-                                      const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
+#ifdef NC_GFX1101
+// The DMA source is read by the GPU next, not the CPU. Avoid cache
+// allocation and writeback traffic for multi-MiB aligned copies.
+void nc_rx_stream_copy(uint8_t* dst, const uint8_t* src, size_t size) noexcept {
+#if defined(__AVX2__)
+    if (!((uintptr_t(dst) | size) & 63)) {
+        for (size_t offset = 0; offset < size; offset += 64) {
+            const auto* in = reinterpret_cast<const __m256i*>(src + offset);
+            auto* out = reinterpret_cast<__m256i*>(dst + offset);
+            _mm256_stream_si256(out, _mm256_loadu_si256(in));
+            _mm256_stream_si256(out+1, _mm256_loadu_si256(in+1));
+        }
+        _mm_sfence();
+        return;
+    }
+#endif
+    std::memcpy(dst,src,size);
+}
+#endif
+
+template<int Count>
+static inline void nc_multi_tok_inner(const uint8_t* packed_row, const uint8_t* scale_row,
+                                      const float* const* x_ptrs, int runtime_count, int K, float* out_m) noexcept {
+    const int cnt = Count ? Count : runtime_count;
 #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
     const int n_blocks = K >> 5;
     const __m128i lut_2x = _mm_setr_epi8(
@@ -202,6 +224,23 @@ void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* 
     (void)packed_row; (void)scale_row; (void)x_ptrs; (void)K;
     for (int m = 0; m < cnt; ++m) out_m[m] = 0.0f;
 #endif
+}
+
+void nc_mxfp4_row_multi_tok_avx2_impl(const uint8_t* packed_row, const uint8_t* scale_row,
+                                      const float* const* x_ptrs, int cnt, int K, float* out_m) noexcept {
+#ifdef NC_GFX1101
+    // Keep accumulators in YMM registers even when bucket sizes vary.
+    switch (cnt) {
+        case 2: return nc_multi_tok_inner<2>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+        case 3: return nc_multi_tok_inner<3>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+        case 4: return nc_multi_tok_inner<4>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+        case 5: return nc_multi_tok_inner<5>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+        case 6: return nc_multi_tok_inner<6>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+        case 7: return nc_multi_tok_inner<7>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+        case 8: return nc_multi_tok_inner<8>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
+    }
+#endif
+    nc_multi_tok_inner<0>(packed_row,scale_row,x_ptrs,cnt,K,out_m);
 }
 
 // ============================================================================

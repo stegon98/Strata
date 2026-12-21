@@ -1310,7 +1310,59 @@ __global__ void k_fp8_block32_dequant_f32(const uint8_t* __restrict__ W_fp8,
     W_f32[idx] = d_fp8_e4m3_to_f32(W_fp8[idx]) * d_e8m0_to_f32(W_e8m0[blk]);
 }
 
-void nc_linear(cublasHandle_t handle,
+// A block owns one token. Reduce Ax in FP32, then add scale * B(Ax) to
+// the original BF16 output. No per-token allocation or cross-stream sync.
+template<int FixedRank>
+__global__ void nc_lora_add(const __nv_bfloat16* x, __nv_bfloat16* y, const float* a,
+                            int K, int N, int rank, float scale) {
+    constexpr int threads = 256;
+    const int tid = threadIdx.x;
+    const int r = FixedRank ? FixedRank : rank;
+    const float* b = a + r*K;
+    x += size_t(blockIdx.x)*K;
+    y += size_t(blockIdx.x)*N;
+    __shared__ float dots[16];
+    __shared__ float partial[threads];
+    // One subgroup per rank for small ranks, with a portable shared-memory reduction.
+    constexpr int group = FixedRank == 2 ? 128 : 16;
+    const int j = tid / group;
+    const int lane = tid % group;
+    float sum = 0;
+    if (j < r) {
+        for (int k = lane; k < K; k += group)
+            sum += a[j*K+k] * nc_bf16_to_f32_dev(x[k]);
+    }
+#if defined(NC_GFX1101) && defined(STRATA_USE_HIP)
+    if constexpr (FixedRank == 2) {
+        // Same order as the 128-way tree. Final five steps stay in wave32.
+        partial[tid] = sum;
+        __syncthreads();
+        if (lane < 64) partial[tid] += partial[tid + 64];
+        __syncthreads();
+        if (lane < 32) {
+            sum = warp_reduce_sum(partial[tid] + partial[tid + 32]);
+            if (lane == 0) dots[j] = sum;
+        }
+    } else
+#endif
+    {
+        partial[tid] = sum;
+        __syncthreads();
+        for (int step = group/2; step; step /= 2) {
+            if (lane < step) partial[tid] += partial[tid+step];
+            __syncthreads();
+        }
+        if (!lane && j < r) dots[j] = partial[tid];
+    }
+    __syncthreads();
+    for (int n = tid; n < N; n += threads) {
+        float delta = 0;
+        for (int i = 0; i < r; ++i) delta += b[n*r+i] * dots[i];
+        y[n] = nc_f32_to_bf16_dev(nc_bf16_to_f32_dev(y[n]) + scale*delta);
+    }
+}
+
+static void nc_linear_base(cublasHandle_t handle,
                const __nv_bfloat16* A, const NcLinearWeight& W,
                __nv_bfloat16* C, int M,
                __nv_bfloat16* scratch, cudaStream_t stream,
@@ -1406,6 +1458,20 @@ void nc_cache_linear_bf16(const NcLinearWeight& W, __nv_bfloat16* dst_bf16, cuda
     } else {
         nc_dequant_to_bf16(W.qtype, W.raw, dst_bf16, total, stream);
     }
+}
+
+void nc_linear(cublasHandle_t handle,
+               const __nv_bfloat16* A, const NcLinearWeight& W,
+               __nv_bfloat16* C, int M,
+               __nv_bfloat16* scratch, cudaStream_t stream,
+               const uint8_t* A_act_img, uint8_t* act_scratch,
+               size_t scratch_elems) {
+    nc_linear_base(handle, A, W, C, M, scratch, stream, A_act_img, act_scratch, scratch_elems);
+    if (!W.lora_ab || M <= 0) return;
+    if (W.lora_rank == 2)
+        nc_lora_add<2><<<M, 256, 0, stream>>>(A, C, W.lora_ab, W.K, W.N, 2, W.lora_scale);
+    else
+        nc_lora_add<0><<<M, 256, 0, stream>>>(A, C, W.lora_ab, W.K, W.N, W.lora_rank, W.lora_scale);
 }
 
 void nc_linear_f32(cublasHandle_t handle,
@@ -3837,6 +3903,20 @@ __device__ __forceinline__ float dot8_mxfp4_2x_bf16x8(uint32_t packed, uint4 xv)
         }
     }
     return s;
+#elif defined(NC_GFX1101) && defined(__gfx1101__)
+    // Two byte permutes decode all eight E2M1 magnitudes, keeping the FMA order.
+    const uint32_t even = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, packed & 0x07070707u);
+    const uint32_t odd = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, (packed >> 4) & 0x07070707u);
+    const uint32_t xw[] = {xv.x, xv.y, xv.z, xv.w};
+    float s = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const float mag = (float)(((j & 1 ? odd : even) >> (8 * (j / 2))) & 255u);
+        const float v = __uint_as_float(__float_as_uint(mag) | (((packed >> (4*j)) & 8u) << 28));
+        const float x = __uint_as_float(j & 1 ? xw[j/2] & 0xffff0000u : xw[j/2] << 16);
+        s = fmaf(v, x, s);
+    }
+    return s;
 #else
     float2 x0 = nc_bf162_to_f32x2_dev(xv.x);
     float2 x1 = nc_bf162_to_f32x2_dev(xv.y);
@@ -4618,6 +4698,58 @@ __global__ void __launch_bounds__(64, 8) k_mxfp4_w2_tc_grouped(
 #endif
 }
 
+#if defined(STRATA_USE_HIP) && defined(NC_GFX1101)
+// RDNA3 wave32: each half-wave replicates the 16 inputs. Lane i writes
+// column i%16 and the even/odd token rows of a 16x16 output tile.
+// E2M1 * E8M0 is exactly representable in BF16 for the model's scales.
+template<bool Down, int K, int N>
+__global__ void nc_rx_expert_tile(
+        const __nv_bfloat16* __restrict__ x, const GpuExpertGroup* groups,
+        const int32_t* ids, const float* weights, __nv_bfloat16* inter,
+        float* out, float clamp, float inv) {
+#if defined(__gfx1101__)
+    using B16 = __bf16 __attribute__((ext_vector_type(16)));
+    using F8 = float __attribute__((ext_vector_type(8)));
+    const GpuExpertGroup g = groups[blockIdx.y];
+    const int lo = threadIdx.x & 15, hi = (threadIdx.x >> 4) & 1;
+    const int row = blockIdx.x * 64 + (threadIdx.x >> 5) * 16 + lo;
+    static_assert(N % 64 == 0 && K % 32 == 0);
+    const auto* wp = (Down ? g.w2_packed : g.w1_packed) + row * (K / 2);
+    const auto* sp = (Down ? g.w2_scale : g.w1_scale) + row * (K / 32);
+    for (int base = 0; base < g.count; base += 16) {
+        const int off = g.tok_offset + base;
+        const bool valid = base + lo < g.count;
+        const int tok = valid ? (Down ? off + lo : ids[off + lo]) : 0;
+        F8 acc = {};
+        #pragma unroll 2
+        for (int k = 0; k < K; k += 16) {
+            B16 a = {}, b;
+            if (valid) __builtin_memcpy(&a, x + (int64_t)tok * K + k, sizeof(a));
+            uint64_t bits;
+            __builtin_memcpy(&bits, wp + k / 2, sizeof(bits));
+            const float scale = 0.5f * d_e8m0_to_f32(sp[k / 32]);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j)
+                b[j] = (__bf16)(scale * d_e2m1_2x_reg((uint32_t)(bits >> (j * 4))));
+            acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, acc);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int t = j * 2 + hi;
+            if (base + t >= g.count) continue;
+            if constexpr (Down)
+                atomicAdd(out + (int64_t)ids[off+t] * N + row, acc[j] * weights[off+t]);
+            else
+                inter[(int64_t)(off+t) * N + row] =
+                    nc_f32_to_bf16_dev(d_clamped_relu2(acc[j], clamp, inv));
+        }
+    }
+#else
+    __builtin_trap();
+#endif
+}
+#endif
+
 void nc_mxfp4_experts_gpu_grouped(
     const __nv_bfloat16* latent_in,
     const GpuExpertGroup* d_groups, int n_groups,
@@ -4627,7 +4759,16 @@ void nc_mxfp4_experts_gpu_grouped(
     bool use_tc) {
     if (n_groups <= 0) return;
 #if defined(STRATA_USE_HIP)
-    use_tc = false;  // the WMMA grouped kernels are compiled out (empty) on HIP
+#if defined(NC_GFX1101)
+    if (use_tc && latent_dim == 768 && inter_dim == 4096) {
+        nc_rx_expert_tile<false,768,4096><<<dim3(64,n_groups),128,0,stream>>>(
+            latent_in,d_groups,d_group_tok_ids,nullptr,inter_scratch,nullptr,clamp_scale,1.0f/clamp_scale);
+        nc_rx_expert_tile<true,4096,768><<<dim3(12,n_groups),128,0,stream>>>(
+            inter_scratch,d_groups,d_group_tok_ids,d_group_weights,nullptr,latent_accum,0,0);
+        return;
+    }
+#endif
+    use_tc = false;  // CUDA-only WMMA below
 #endif
     if (use_tc && (latent_dim & 31) == 0 && (inter_dim & 31) == 0) {
         dim3 g1((inter_dim + 31) / 32, n_groups);

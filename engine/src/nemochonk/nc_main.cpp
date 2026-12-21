@@ -1,6 +1,7 @@
 // engine/src/nemochonk/nc_main.cpp - `strata-nemochonk` native Strata CLI, benchmark runner, and --serve protocol.
 #include "nc_config.hpp"
 #include "nc_engine.hpp"
+#include "nc_lora.hpp"
 #include "nc_tekken.hpp"
 #include "nc_http_server.hpp"
 #include "nc_sampling.hpp"
@@ -104,6 +105,8 @@ void print_usage() {
         "  strata-nemochonk --model DIR --serve [options]\n"
         "  strata-nemochonk --model DIR --port 8080 [--host 127.0.0.1] [options]\n\n"
         "Options:\n"
+        "  --lora FILE            GGUF LoRA for NemoChonk trunk output projections (ranks 1..16)\n"
+        "  --lora-scale F         Adapter strength (default 1, 0 bypasses the adapter)\n"
         "  --model PATH           HF safetensors directory OR GGUF file/directory (auto-detected, native Strata)\n"
         "  --chat TEXT            User message formatted with Mistral v15 chat + reasoning template\n"
         "  --system TEXT          Optional system prompt for --chat\n"
@@ -160,7 +163,8 @@ void print_usage() {
         NEMOCHONK_VERSION);
 }
 
-int run_info(const std::string& model_dir) {
+int run_info(const NcEngineOpts& opts) {
+    const auto& model_dir = opts.model_dir;
     NcConfig cfg;
     std::string err;
     size_t n_shards = 0, n_tensors = 0;
@@ -168,6 +172,11 @@ int run_info(const std::string& model_dir) {
     if (is_gguf) {
         NcGgufDir gguf;
         if (!gguf.open(model_dir, err) || !parse_nc_config_from_gguf(gguf, cfg, err)) {
+            std::fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return 1;
+        }
+        NcLoraAdapter adapter;
+        if (!adapter.load(gguf, opts.lora_path, opts.lora_scale, err)) {
             std::fprintf(stderr, "ERROR: %s\n", err.c_str());
             return 1;
         }
@@ -213,9 +222,14 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     double total_expert_vram_gib = pl.peer_expert_vram_gib;
     for (double g : pl.expert_vram_gib) total_expert_vram_gib += g;
     const int expert_cache_mib = (int)std::llround(total_expert_vram_gib * 1024.0);
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d "
+#if defined(STRATA_USE_HIP)
+    const char* backend = "hip";
+#else
+    const char* backend = "cuda";
+#endif
+    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=%s gpus=%d blocks=%d vocab=%d chunk=%d "
                 "vram_experts=%d/%d expert_slots=%d experts=%d expert_cache_mib=%d mtp=%d images=%d\n",
-                pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
+                backend, pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, eng.max_chunk(),
                 total_gpu_experts, pl.total_moe_experts,
                 total_gpu_experts, pl.total_moe_experts, expert_cache_mib,
                 (int)pl.mtp_loaded, (int)eng.has_mmproj());
@@ -741,6 +755,7 @@ int main(int argc, char** argv) {
     float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
     int top_k = 0;
     uint64_t seed = 42;
+    bool have_scale = false;
     bool do_info = false, do_bench = false, do_serve = false;
     NcHttpServerConfig http_cfg;
     int http_port = 0;
@@ -760,6 +775,23 @@ int main(int argc, char** argv) {
         else if (a == "--host") http_cfg.host = nx();
         else if (a == "--served-model-name") http_cfg.served_model_name = nx();
         else if (a == "--model") opts.model_dir = nx();
+        else if (a == "--lora") {
+            if (!opts.lora_path.empty() || (opts.lora_path = nx()).empty()) {
+                std::fprintf(stderr, "Expected exactly one nonempty --lora path\n");
+                return 2;
+            }
+        }
+        else if (a == "--lora-scale") {
+            const auto arg = nx();
+            char* end = nullptr;
+            errno = 0;
+            opts.lora_scale = std::strtof(arg.c_str(), &end);
+            if (have_scale || errno || end == arg.c_str() || *end || !std::isfinite(opts.lora_scale)) {
+                std::fprintf(stderr, "Invalid or repeated --lora-scale\n");
+                return 2;
+            }
+            have_scale = true;
+        }
         else if (a == "--chat") chat_msg = nx();
         else if (a == "--system") system_msg = nx();
         else if (a == "--reasoning") reasoning_effort = nx();
@@ -823,7 +855,12 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
-    if (do_info) return run_info(opts.model_dir);
+    if ((have_scale && opts.lora_path.empty()) ||
+        (!opts.lora_path.empty() && !NcGgufDir::is_gguf_path(opts.model_dir))) {
+        std::fprintf(stderr, "LoRA requires --lora FILE and a GGUF base model\n");
+        return 2;
+    }
+    if (do_info) return run_info(opts);
 
     if (num_gpus_flag > 0 && !explicit_gpu_ids) {
         opts.gpu_ids.clear();

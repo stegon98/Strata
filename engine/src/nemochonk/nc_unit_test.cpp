@@ -1687,8 +1687,8 @@ static bool test_gpu_sampling() {
     return pass;
 }
 
-static bool test_mxfp4_tc_grouped_parity() {
-#if defined(STRATA_USE_HIP)
+static bool test_mxfp4_tc_grouped_parity(int T = 32) {
+#if defined(STRATA_USE_HIP) && !defined(NC_GFX1101)
     std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on HIP (nvcuda::wmma kernels are CUDA-only)\n");
     return true;
 #endif
@@ -1696,7 +1696,11 @@ static bool test_mxfp4_tc_grouped_parity() {
         std::printf("[PASS/CHECK] MXFP4 Grouped WMMA TC: skipped on sm_%d (< sm_80)\n", nc_device_sm_version(0));
         return true;
     }
-    const int T = 32, L = 768, I = 768;
+#if defined(NC_GFX1101)
+    const int L = 768, I = 4096;
+#else
+    const int L = 768, I = 768;
+#endif
     const float clamp_s = 16.0f;
     std::mt19937 rng(4242);
     std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
@@ -1767,6 +1771,14 @@ static bool test_mxfp4_tc_grouped_parity() {
         nb  += (double)tc[i] * tc[i];
     }
     double cos_sim = dot / (std::sqrt(na * nb) + 1e-12);
+#if defined(NC_GFX1101)
+    std::printf("gfx1101 WMMA T=%d cosine=%.10f relative L2=%.7g\n", T, cos_sim,
+                std::sqrt(std::max(0.0,na+nb-2*dot)/na));
+    cudaFree(dw1p); cudaFree(dw2p); cudaFree(dw1s); cudaFree(dw2s);
+    cudaFree(d_lat); cudaFree(d_inter); cudaFree(d_acc_ref); cudaFree(d_acc_tc);
+    cudaFree(d_toks); cudaFree(d_wts); cudaFree(d_grp);
+    return cudaGetLastError() == cudaSuccess && cos_sim > .99999 && std::abs(nb/na-1) < .001;
+#endif
     cudaEvent_t ev0, ev1, ev2;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2);
     // Warmup + saturated benchmark (64 groups x 32 tokens, L=3072, I=1024)
@@ -2954,7 +2966,14 @@ static bool test_decode_serve_path() {
     return ok;
 }
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef NC_GFX1101
+    if (argc == 2 && !std::strcmp(argv[1],"--rx-check")) {
+        bool pass = test_mxfp4_cpu_gpu_parity() && test_grouped_gpu_vs_cpu_mxfp4() && test_grouped_cpu_mxfp4();
+        for (int t : {1,7,8,9,16,17,31,32,63}) pass &= test_mxfp4_tc_grouped_parity(t);
+        return pass ? 0 : 1;
+    }
+#endif
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool ok = true;
     ok &= test_auto_cpu_threads();

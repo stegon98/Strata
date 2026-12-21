@@ -23,6 +23,8 @@ namespace strata::nemochonk {
 
 struct NcEngineOpts {
     std::string model_dir;
+    std::string lora_path;
+    float lora_scale = 1.0f;
     std::vector<int> gpu_ids = {0};     // e.g. {0} for 1x3090, {0, 1} for 2x3090
     int peer_device = -1;               // >=0: asymmetric Peer Experts GPU (all dense/KV on gpu_ids[0], cold MoE tier on peer_device)
     int peer_direct_signal = -1;        // -1 = read STRATA_PEER_DIRECT_SIGNAL env (default 0), 0 = off, 1 = hardware mapped-flag handoff
