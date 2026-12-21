@@ -56617,6 +56617,177 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NC_PCIE_MIN_REUSE",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 3764,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "5",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0cf83fd4cb",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "0cf83fd4cb",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "",
+   "note": "gfx1101 NemoChonk build (NC_GFX1101) only: tokens of a prefill chunk that must use an expert before it is sent over PCIe. Default 6; 14 measured best on an RX 7800 XT",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_PCIE_MIN_T",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 4308,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0cf83fd4cb",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "0cf83fd4cb",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "",
+   "note": "gfx1101 NemoChonk build (NC_GFX1101) only: smallest prefill chunk that sends experts over PCIe. Default 32",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_PCIE_PERCENT",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 3763,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "0cf83fd4cb",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "0cf83fd4cb",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "",
+   "note": "gfx1101 NemoChonk build (NC_GFX1101) only: share, in percent, of a layer's missing experts that one prefill chunk may send over PCIe. Default 5; 100 measured best on an RX 7800 XT with --chunk 2048",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_SWAPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 4564,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 4600,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "810936c000",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "810936c000",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "",
+   "note": "gfx1101 NemoChonk build (NC_GFX1101) only: experts moved into VRAM per generated token, 0 to 8. Unset or 0 is off; needs --promote 0",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_NC_SWAP_RAM_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/nemochonk/nc_engine.cu",
+     "line": 4566,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "2048",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "810936c000",
+   "first_date": "2026-12-21",
+   "since": null,
+   "last_commit": "810936c000",
+   "last_date": "2026-12-21",
+   "status": "opt-in",
+   "owner": "",
+   "note": "gfx1101 NemoChonk build (NC_GFX1101) only: RAM in MiB for the copies that STRATA_NC_SWAPS needs. Default 2048",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NIB_GU_PROTO",
    "backends": [
     "cuda-hip"
